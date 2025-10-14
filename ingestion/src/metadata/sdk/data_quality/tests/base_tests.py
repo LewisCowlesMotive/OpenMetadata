@@ -15,6 +15,7 @@ from typing import List, Optional
 
 from typing_extensions import Self
 
+from metadata.data_quality.api.models import TestCaseDefinition
 from metadata.generated.schema.tests.testCase import TestCaseParameterValue
 
 
@@ -39,6 +40,7 @@ class BaseTest:
         name: Optional[str] = None,
         display_name: Optional[str] = None,
         description: Optional[str] = None,
+        compute_passed_failed_row_count: bool = False,
     ):
         """Initialize a test definition.
 
@@ -53,7 +55,7 @@ class BaseTest:
         self.name: Optional[str] = name
         self.display_name: Optional[str] = display_name
         self.description: Optional[str] = description
-        self.compute_passed_failed_row_count: bool = False
+        self.compute_passed_failed_row_count: bool = compute_passed_failed_row_count
 
     def with_name(self, name: str) -> Self:
         """Set a custom test case name.
@@ -106,6 +108,20 @@ class BaseTest:
         self.compute_passed_failed_row_count = compute
         return self
 
+    def to_test_case_definition(self) -> TestCaseDefinition:
+        """Create a test case definition from this test definition.
+        Returns:
+            TestCaseDefinition instance
+        """
+        return TestCaseDefinition(
+            testDefinitionName=self.test_definition_name,
+            name=self.name or self.test_definition_name,
+            description=self.description,
+            displayName=self.display_name,
+            parameterValues=self.parameters,
+            computePassedFailedRowCount=self.compute_passed_failed_row_count,
+        )
+
 
 class TableTest(BaseTest):
     """Base class for table-level data quality test definitions.
@@ -138,6 +154,7 @@ class ColumnTest(BaseTest):
         name: Optional[str] = None,
         display_name: Optional[str] = None,
         description: Optional[str] = None,
+        compute_passed_failed_row_count: bool = False,
     ):
         """Initialize a column test definition.
 
@@ -148,5 +165,26 @@ class ColumnTest(BaseTest):
             display_name: Human-readable name for UI display (auto-generated if not provided)
             description: Description of what this test validates (auto-generated if not provided)
         """
-        super().__init__(test_definition_name, name, display_name, description)
+        super().__init__(
+            test_definition_name,
+            name,
+            display_name,
+            description,
+            compute_passed_failed_row_count,
+        )
         self.column_name: str = column
+
+    def to_test_case_definition(self) -> TestCaseDefinition:
+        """Create a test case definition from this test definition.
+        Returns:
+            TestCaseDefinition instance
+        """
+        return TestCaseDefinition(
+            testDefinitionName=self.test_definition_name,
+            name=self.name or self.test_definition_name,
+            columnName=self.column_name,
+            description=self.description,
+            displayName=self.display_name,
+            parameterValues=self.parameters,
+            computePassedFailedRowCount=self.compute_passed_failed_row_count,
+        )

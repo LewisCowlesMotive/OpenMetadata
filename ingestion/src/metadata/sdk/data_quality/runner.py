@@ -15,9 +15,14 @@
 import uuid
 from typing import Any, List, Optional, cast
 
+import yaml
 from typing_extensions import Self
 
-from metadata.data_quality.api.models import TestCaseResultResponse
+from metadata.data_quality.api.models import (
+    TestCaseDefinition,
+    TestCaseResultResponse,
+    TestSuiteProcessorConfig,
+)
 from metadata.data_quality.runner.base_test_suite_source import BaseTestSuiteRunner
 from metadata.data_quality.runner.core import DataTestsRunner
 from metadata.generated.schema.entity.data.table import Table
@@ -29,6 +34,7 @@ from metadata.generated.schema.entity.services.databaseService import (
     DatabaseService,
 )
 from metadata.generated.schema.metadataIngestion.testSuitePipeline import (
+    TestSuiteConfigType,
     TestSuitePipeline,
 )
 from metadata.generated.schema.metadataIngestion.workflow import (
@@ -47,7 +53,6 @@ from metadata.ingestion.ometa.ometa_api import OpenMetadata as OMeta
 from metadata.sdk import OpenMetadata
 from metadata.sdk import client as get_client
 from metadata.sdk.data_quality.tests import BaseTest
-from metadata.sdk.types import OMetaClient
 from metadata.utils import entity_link
 
 
@@ -64,7 +69,7 @@ class TestRunner:
     Attributes:
         table_fqn: Fully qualified name of the table to test
         test_definitions: List of test definitions to execute
-        metadata: OpenMetadata API client
+        client: OpenMetadata API client
         table_entity: Table entity from OpenMetadata
         service_connection: Database connection from the service
         _runner: Internal test runner instance
@@ -79,7 +84,7 @@ class TestRunner:
     def __init__(
         self,
         table_fqn: str,
-        metadata: Optional[OpenMetadata] = None,
+        client: Optional[OMeta[Any, Any]] = None,
     ):
         """Initialize TestRunner with table FQN and optional OpenMetadata client.
 
@@ -88,20 +93,16 @@ class TestRunner:
             metadata: Optional OpenMetadata client (will create one if not provided)
         """
         self.table_fqn: str = table_fqn
-        self.test_definitions: List[BaseTest] = []
+        self.test_definitions: List[TestCaseDefinition] = []
 
-        if metadata is None:
+        if client is None:
             metadata: OpenMetadata = get_client()
+            client: OMeta[Any, Any] = metadata.ometa
 
-        self.metadata: OpenMetadata = metadata
+        self.client: OMeta[Any, Any] = client
         self.table_entity: Optional[Table] = None
         self.service_connection: Optional[DatabaseConnection] = None
         self._runner: Optional[Any] = None
-
-    @property
-    def client(self) -> OMetaClient:
-        """Return the active OpenMetadata client."""
-        return self.metadata.ometa
 
     @property
     def tables(self) -> OMeta[Table, Any]:
@@ -115,13 +116,14 @@ class TestRunner:
 
     @property
     def tests(self) -> OMeta[TestDefinition, Any]:
+        """Convenience property for type-safe access to `TestDefinition`s operations."""
         return cast(OMeta[TestDefinition, Any], self.client)
 
     @classmethod
     def for_table(
         cls,
         table_fqn: str,
-        metadata: Optional[OpenMetadata] = None,
+        client: Optional[OMeta[Any, Any]] = None,
     ) -> Self:
         """Initialize runner for a specific table FQN.
 
@@ -138,7 +140,7 @@ class TestRunner:
             >>> runner.add_test(TableColumnCountToBeBetween(min_count=10))
             >>> results = runner.run()
         """
-        runner = cls(table_fqn, metadata=metadata)
+        runner = cls(table_fqn, client=client)
         runner._initialize()
         return runner
 
@@ -153,6 +155,61 @@ class TestRunner:
             TestRunner instance
         """
         return cls.for_table(table_fqn)
+
+    @classmethod
+    def from_yaml_file(
+        cls,
+        file_path: str,
+        use_connection_from_yaml: bool = False,
+        client: Optional[OMeta[Any, Any]] = None,
+    ) -> Self:
+        """Build TestRunner from a YAML workflow file."""
+        with open(file_path, "r", encoding="utf-8") as stream:
+            return cls.from_yaml_string(stream.read(), use_connection_from_yaml, client)
+
+    @classmethod
+    def from_yaml_string(
+        cls,
+        string: str,
+        use_connection_from_yaml: bool = False,
+        client: Optional[OMeta[Any, Any]] = None,
+    ) -> Self:
+        """Build TestRunner from a YAML workflow string."""
+        data = yaml.safe_load(string)
+
+        config = OpenMetadataWorkflowConfig(**data)
+        source = config.source
+
+        assert (
+            source.type == TestSuiteConfigType.TestSuite.value
+        ), f"Can't create test suite for source type: {source.type}"
+
+        source_config = source.sourceConfig.config
+        assert isinstance(
+            source_config, TestSuitePipeline
+        ), f"Can't create test suite for source config type: {type(source.sourceConfig.config)}"
+        assert (
+            source_config.entityFullyQualifiedName is not None
+        ), "TestSuitePipeline config must have entity fully qualified name"
+
+        if use_connection_from_yaml:
+            client = OMeta(config=config.workflowConfig.openMetadataServerConfig)
+
+        runner = cls.for_table(
+            source_config.entityFullyQualifiedName.root, client=client
+        )
+
+        processor: Optional[TestSuiteProcessorConfig] = None
+        if config.processor and config.processor.config:
+            processor = TestSuiteProcessorConfig(**config.processor.config.model_dump())
+
+        if processor is None:
+            return runner
+
+        if tests_definitions := processor.testCases:
+            runner.test_definitions = tests_definitions
+
+        return runner
 
     def _initialize(self) -> None:
         """Fetch table entity and service connection from OpenMetadata.
@@ -207,7 +264,7 @@ class TestRunner:
         Returns:
             Self for method chaining
         """
-        self.test_definitions.append(test_definition)
+        self.test_definitions.append(test_definition.to_test_case_definition())
         return self
 
     def add_tests(self, *test_definitions: BaseTest) -> Self:
@@ -229,10 +286,10 @@ class TestRunner:
             _ = self.add_test(test_definition)
         return self
 
-    def _build_test_case(self, test_def: BaseTest) -> TestCase:
-        """Convert TestDefinition to TestCase object.
+    def _build_test_case(self, test_def: TestCaseDefinition) -> TestCase:
+        """Convert TestCaseDefinition to TestCase object.
 
-        This method builds a TestCase entity from a TestDefinition, generating unique
+        This method builds a TestCase entity from a TestCaseDefinition, generating unique
         identifiers, constructing entity links, and setting up all required metadata.
 
         Args:
@@ -241,15 +298,7 @@ class TestRunner:
         Returns:
             TestCase object ready for execution
         """
-        if test_def.name is None:
-            assert self.table_entity is not None
-            test_def.name = (
-                f"{self.table_entity.name.root}_"
-                + f"{test_def.test_definition_name}_"
-                + f"{uuid.uuid4().hex[:8]}"
-            )
-
-        column_name = getattr(test_def, "column_name", None)
+        column_name = test_def.columnName
         entity_link_str = (
             entity_link.get_entity_link(  # pyright: ignore[reportUnknownMemberType]
                 Table,
@@ -260,7 +309,7 @@ class TestRunner:
 
         test_definition = self.tests.get_by_name(
             TestDefinition,
-            fqn=test_def.test_definition_name,
+            fqn=test_def.testDefinitionName,
             fields=["id", "fullyQualifiedName"],
         )
 
@@ -283,14 +332,16 @@ class TestRunner:
         test_case = TestCase(
             id=uuid.uuid4(),
             name=test_def.name,
-            displayName=test_def.display_name,
+            displayName=test_def.displayName,
             description=test_def.description,
             fullyQualifiedName=f"{self.table_fqn}.{test_def.name}",
             testDefinition=test_definition_ref,
             entityLink=EntityLink(entity_link_str),
             testSuite=test_suite_ref,
-            parameterValues=test_def.parameters if test_def.parameters else None,
-            computePassedFailedRowCount=test_def.compute_passed_failed_row_count,
+            parameterValues=test_def.parameterValues
+            if test_def.parameterValues
+            else None,
+            computePassedFailedRowCount=test_def.computePassedFailedRowCount,
         )
 
         return test_case
